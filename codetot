@@ -1,0 +1,167 @@
+from controller import Robot
+import numpy as np
+import tempfile
+import os
+import csv
+import warnings
+
+# Bỏ qua cảnh báo NumPy phiên bản cũ
+warnings.filterwarnings("ignore", message="A module that was compiled using NumPy 1.x")
+
+try:
+    import ikpy.chain
+except ImportError:
+    print("LỖI: Chưa cài thư viện ikpy. Chạy: sudo pip3 install ikpy")
+
+class UR5eFilletController:
+    def __init__(self):
+        self.robot = Robot()
+        self.timestep = int(self.robot.getBasicTimeStep())
+        self.dt = self.timestep / 1000.0
+        
+        # 1. Khởi tạo Motor và Sensor
+        joint_names = ['shoulder_pan_joint', 'shoulder_lift_joint', 'elbow_joint',
+                       'wrist_1_joint', 'wrist_2_joint', 'wrist_3_joint']
+        self.motors = []
+        self.position_sensors = []
+        
+        for name in joint_names:
+            motor = self.robot.getDevice(name)
+            self.motors.append(motor)
+            ps = motor.getPositionSensor()
+            ps.enable(self.timestep)
+            self.position_sensors.append(ps)
+
+        # 2. Load URDF cho Động học nghịch
+        urdf_string = self.robot.getUrdf()
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.urdf', delete=False) as temp_file:
+            temp_file.write(urdf_string)
+            self.urdf_path = temp_file.name
+        
+        self.arm_chain = ikpy.chain.Chain.from_urdf_file(
+            self.urdf_path, 
+            active_links_mask=[False, True, True, True, True, True, True]
+        )
+        os.remove(self.urdf_path)
+
+        # 3. Biến lưu log
+        self.log_time, self.log_exp_x, self.log_exp_y = [], [], []
+        self.log_act_x, self.log_act_y, self.log_act_z = [], [], []
+        self.log_velocity = []
+        self.data_exported = False
+
+    def bezier_curve(self, A, P_corner, B, num_points):
+        """Tạo đường cong Bezier bậc 2."""
+        curve = []
+        for t in np.linspace(0, 1, num_points):
+            point = ((1 - t)**2) * A + (2 * (1 - t) * t) * P_corner + (t**2) * B
+            curve.append(point)
+        return curve
+
+    def generate_4point_fillet(self, P1, P2, P3, P4, radius, speed=0.12):
+        """Quy hoạch quỹ đạo Fillet dựa trên vận tốc m/s."""
+        P1, P2, P3, P4 = np.array(P1), np.array(P2), np.array(P3), np.array(P4)
+        path = []
+        step_dist = speed * self.dt
+
+        v1, v2 = P2 - P1, P3 - P2
+        A1 = P2 - (v1 / np.linalg.norm(v1)) * radius
+        B1 = P2 + (v2 / np.linalg.norm(v2)) * radius
+        v3 = P4 - P3
+        A2 = P3 - (v2 / np.linalg.norm(v2)) * radius
+        B2 = P3 + (v3 / np.linalg.norm(v3)) * radius
+
+        def get_pts(start, end):
+            d = np.linalg.norm(end - start)
+            n = max(1, int(d / step_dist))
+            return [start + (end - start) * (t / n) for t in range(n)]
+
+        path.extend(get_pts(P1, A1))
+        path.extend(self.bezier_curve(A1, P2, B1, 35)) # Bo góc 1
+        path.extend(get_pts(B1, A2))
+        path.extend(self.bezier_curve(A2, P3, B2, 35)) # Bo góc 2
+        path.extend(get_pts(B2, P4))
+        return path
+
+    def export_data(self):
+        print("\n--- Đang xuất dữ liệu CSV ---")
+        with open('tracking_data1.csv', 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['Time(s)', 'Exp_X', 'Exp_Y', 'Act_X', 'Act_Y'])
+            for i in range(len(self.log_time)):
+                writer.writerow([self.log_time[i], self.log_exp_x[i], self.log_exp_y[i], self.log_act_x[i], self.log_act_y[i]])
+        
+        with open('velocity_data1.csv', 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['Time(s)', 'Velocity_m_s'])
+            for i in range(len(self.log_time)):
+                writer.writerow([self.log_time[i], self.log_velocity[i]])
+        print("Đã lưu xong tracking_data1.csv và velocity_data1.csv")
+
+    def run(self):
+        # Waypoints chính
+        P1, P2, P3, P4 = [0.3, 0.3, 0.3], [0.5, 0.3, 0.3], [0.5, -0.3, 0.3], [0.3, -0.3, 0.3]
+        
+        # 1. Warm-up (Khởi động bằng Joint Space để tránh chạm đất và vọt lố)
+        self.robot.step(self.timestep)
+        init_q = [s.getValue() for s in self.position_sensors]
+        q_P1 = self.arm_chain.inverse_kinematics(P1, initial_position=[0]+init_q)
+        
+        warmup_joints = []
+        for t in np.linspace(0, 1, 100):
+            warmup_joints.append(np.array([0]+init_q) + t * (np.array(q_P1) - np.array([0]+init_q)))
+
+        # 2. Giải IK cho Quỹ đạo chính
+        print("Đang quy hoạch quỹ đạo Fillet...")
+        main_path = self.generate_4point_fillet(P1, P2, P3, P4, 0.08, speed=0.12)
+        main_joint_trajectory = []
+        curr_q = q_P1
+        for target in main_path:
+            sol = self.arm_chain.inverse_kinematics(target, initial_position=curr_q)
+            main_joint_trajectory.append(sol)
+            curr_q = sol
+
+        # 3. Cool-down (Giữ vị trí cuối để vận tốc về 0 êm)
+        cooldown_joints = [main_joint_trajectory[-1]] * 50
+
+        full_q_path = warmup_joints + main_joint_trajectory + cooldown_joints
+
+        # 4. Vòng lặp thực thi
+        print("Robot xuất phát!")
+        idx, start_time = 0, self.robot.getTime()
+        while self.robot.step(self.timestep) != -1:
+            if idx < len(full_q_path):
+                for i in range(6):
+                    self.motors[i].setPosition(full_q_path[idx][i+1])
+                
+                curr_t = self.robot.getTime() - start_time
+                act_q = [s.getValue() for s in self.position_sensors]
+                fk = self.arm_chain.forward_kinematics([0] + act_q)
+                ax, ay, az = fk[0, 3], fk[1, 3], fk[2, 3]
+
+                # Tính vận tốc
+                v = 0
+                if len(self.log_act_x) > 0:
+                    d = np.sqrt((ax-self.log_act_x[-1])**2 + (ay-self.log_act_y[-1])**2 + (az-self.log_act_z[-1])**2)
+                    v = d / self.dt
+
+                # Log dữ liệu sau Warm-up
+                if idx >= len(warmup_joints):
+                    self.log_time.append(curr_t)
+                    m_idx = idx - len(warmup_joints)
+                    if m_idx < len(main_path):
+                        self.log_exp_x.append(main_path[m_idx][0])
+                        self.log_exp_y.append(main_path[m_idx][1])
+                    else:
+                        self.log_exp_x.append(P4[0]); self.log_exp_y.append(P4[1])
+                    
+                    self.log_act_x.append(ax); self.log_act_y.append(ay); self.log_act_z.append(az)
+                    self.log_velocity.append(v)
+                idx += 1
+            else:
+                if not self.data_exported: self.export_data(); self.data_exported = True
+                break
+
+if __name__ == "__main__":
+    controller = UR5eFilletController()
+    controller.run()
